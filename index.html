@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Research Data Cleaning Assistant</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<style>
+:root{--bg:#f5f1ea;--ink:#1f2229;--card:#fff;--line:#d8cdbb;--gold:#9a6f3f;--flag:#f8dcd6}
+@media(prefers-color-scheme:dark){:root{--bg:#1f2229;--ink:#f5f1ea;--card:#2b3038;--line:#474d57;--gold:#d2aa78;--flag:#6a302b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+main{max-width:960px;margin:auto;padding:24px 16px}
+h1{font-size:clamp(1.8rem,6vw,3rem);line-height:1.15;border-bottom:3px solid var(--gold);padding-bottom:16px}
+button,.file{font:inherit;padding:10px 16px;border:1px solid var(--gold);background:var(--card);color:var(--ink);border-radius:6px;cursor:pointer;margin:0 8px 8px 0}
+#run{background:var(--gold);color:var(--bg)}
+button:disabled{opacity:.4;cursor:default}
+.stats{display:flex;flex-wrap:wrap;gap:24px;margin:16px 0}
+.stats b{display:block;font-size:2rem;color:var(--gold)}
+.scroll{overflow:auto;max-height:420px;background:var(--card);border:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-size:14px}
+td,th{border:1px solid var(--line);padding:6px 10px;text-align:left;white-space:nowrap}
+tr.flag{background:var(--flag)}
+</style>
+</head>
+<body>
+<main>
+<h1>Research Data Cleaning Assistant</h1>
+<p>Upload a CSV to remove duplicates, fill missing values and flag unusual rows. Your file stays in your browser.</p>
+<label class="file">Choose CSV <input type="file" id="file" accept=".csv"></label>
+<button id="sample">Load sample data</button>
+<p><label>Share of rows to flag: <output id="pct">5</output>%<br><input type="range" id="rate" min="1" max="20" value="5"></label></p>
+<button id="run" disabled>Clean data</button>
+<button id="csv" disabled>Download cleaned CSV</button>
+<button id="json" disabled>Download audit report</button>
+<p id="msg" role="status">Choose a file or load the sample to start.</p>
+<div class="stats" id="stats"></div>
+<div class="scroll" id="preview" hidden></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let raw=[],clean=[],audit={};
+const NULLS=['','null','nan','na','n/a','none'];
+const esc=v=>String(v).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function load(rows){
+  raw=rows;
+  $('run').disabled=!rows.length;$('csv').disabled=$('json').disabled=true;
+  $('stats').innerHTML='';
+  $('msg').textContent=rows.length?rows.length+' rows loaded. Select Clean data.':'No rows found. Check that the file has a header row and data.';
+  show(rows);
+}
+function show(rows){
+  $('preview').hidden=!rows.length;
+  if(!rows.length)return;
+  const cols=Object.keys(rows[0]);
+  $('preview').innerHTML='<table><tr>'+cols.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr>'+
+    rows.slice(0,200).map(r=>'<tr class="'+(r.is_anomaly_flag?'flag':'')+'">'+cols.map(c=>'<td>'+esc(r[c]??'')+'</td>').join('')+'</tr>').join('')+'</table>';
+}
+$('file').onchange=e=>{
+  const f=e.target.files[0];
+  if(f)Papa.parse(f,{header:true,skipEmptyLines:true,complete:r=>load(r.data)});
+};
+$('rate').oninput=e=>$('pct').textContent=e.target.value;
+
+$('sample').onclick=()=>{
+  const rows=[];
+  for(let i=1;i<=250;i++)rows.push({sample_id:i,cohort:i%2?'Control':' Treatment ',temperature_c:(36+Math.random()*2).toFixed(1),ph_level:(7+Math.random()*.6).toFixed(2),yield_mg:(45+Math.random()*10).toFixed(1)});
+  rows[10].ph_level='19.4';rows[40].yield_mg='999';rows[70].temperature_c='-18.2';
+  rows[20].temperature_c='NaN';rows[30].ph_level='NULL';rows[50].yield_mg='';
+  for(let i=0;i<5;i++)rows.push({...rows[i*7]});
+  load(rows);
+};
+
+const median=a=>{const s=[...a].sort((x,y)=>x-y),m=s.length>>1;return s.length%2?s[m]:(s[m-1]+s[m])/2};
+const mode=a=>{const n=new Map();a.forEach(v=>n.set(v,(n.get(v)||0)+1));return [...n].sort((x,y)=>y[1]-x[1])[0]?.[0]??''};
+
+// Isolation Forest: unusual rows are separated by fewer random splits
+const c=n=>n>2?2*(Math.log(n-1)+.5772)-2*(n-1)/n:n===2?1:0;
+function tree(X,d,max){
+  if(d>=max||X.length<=1)return{n:X.length};
+  const f=Math.random()*X[0].length|0,v=X.map(r=>r[f]),lo=Math.min(...v),hi=Math.max(...v);
+  if(lo===hi)return{n:X.length};
+  const s=lo+Math.random()*(hi-lo);
+  return{f,s,l:tree(X.filter(r=>r[f]<s),d+1,max),r:tree(X.filter(r=>r[f]>=s),d+1,max)};
+}
+const depth=(x,t,d=0)=>t.l?depth(x,x[t.f]<t.s?t.l:t.r,d+1):d+c(t.n);
+function scores(X){
+  const size=Math.min(256,X.length),trees=[];
+  for(let i=0;i<200;i++){
+    const s=[...X];
+    for(let j=0;j<size;j++){const k=j+(Math.random()*(s.length-j)|0);[s[j],s[k]]=[s[k],s[j]]}
+    trees.push(tree(s.slice(0,size),0,Math.ceil(Math.log2(size))));
+  }
+  return X.map(x=>2**(-trees.reduce((a,t)=>a+depth(x,t),0)/trees.length/c(size)));
+}
+
+$('run').onclick=()=>{
+  const names=Object.keys(raw[0]);
+  const cols=names.map(n=>n.trim().toLowerCase().replace(/\s+/g,'_'));
+  if(new Set(cols).size<cols.length){$('msg').textContent='Two columns have the same name. Rename one and upload again.';return}
+  const seen=new Set();clean=[];
+  raw.forEach(r=>{
+    const o={};
+    names.forEach((n,i)=>{const v=String(r[n]??'').trim();o[cols[i]]=NULLS.includes(v.toLowerCase())?null:v});
+    const key=JSON.stringify(o);
+    if(!seen.has(key)){seen.add(key);clean.push(o)}
+  });
+  const numeric=[],imputed={};
+  cols.forEach(k=>{
+    const have=clean.map(r=>r[k]).filter(v=>v!==null);
+    const isNum=have.length&&have.filter(v=>isFinite(v)).length/have.length>=.8;
+    const fill=isNum?median(have.filter(v=>isFinite(v)).map(Number)):mode(have);
+    if(isNum&&!/(^|_)id$/.test(k))numeric.push(k);
+    clean.forEach(r=>{
+      if(r[k]===null||(isNum&&!isFinite(r[k]))){r[k]=fill;imputed[k]=(imputed[k]||0)+1}
+      else if(isNum)r[k]=Number(r[k]);
+    });
+  });
+  let flagged=0;
+  clean.forEach(r=>r.is_anomaly_flag=0);
+  if(numeric.length&&clean.length>10){
+    const sc=scores(clean.map(r=>numeric.map(k=>r[k])));
+    flagged=Math.max(1,Math.round(clean.length*$('rate').value/100));
+    sc.map((s,i)=>[s,i]).sort((a,b)=>b[0]-a[0]).slice(0,flagged).forEach(([,i])=>clean[i].is_anomaly_flag=1);
+  }
+  const filled=Object.values(imputed).reduce((a,b)=>a+b,0);
+  audit={raw_rows:raw.length,cleaned_rows:clean.length,duplicates_removed:raw.length-clean.length,values_imputed:imputed,flagged_rows:flagged,flag_rate_percent:+$('rate').value,numeric_columns_checked:numeric};
+  $('stats').innerHTML=[['Raw rows',raw.length],['Cleaned rows',clean.length],['Duplicates removed',audit.duplicates_removed],['Values filled',filled],['Rows flagged',flagged]].map(([l,v])=>'<div><b>'+v+'</b>'+l+'</div>').join('');
+  $('msg').textContent='Done. Flagged rows are highlighted and listed first; none were deleted.';
+  show([...clean].sort((a,b)=>b.is_anomaly_flag-a.is_anomaly_flag));
+  $('csv').disabled=$('json').disabled=false;
+};
+
+function save(name,text){
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([text]));a.download=name;a.click();
+  URL.revokeObjectURL(a.href);
+}
+$('csv').onclick=()=>save('cleaned_data.csv',Papa.unparse(clean,{escapeFormulae:true}));
+$('json').onclick=()=>save('audit_report.json',JSON.stringify(audit,null,2));
+</script>
+</body>
+</html>
